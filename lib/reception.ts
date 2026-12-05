@@ -467,5 +467,5 @@ export function createReception(
     }
   }
 
-  return { view, summaryFor, waitingFor, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
+  return { isReady: () => ready, activeThreads: () => [...destinations.values()], view, summaryFor, waitingFor, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
 }

@@ -704,7 +704,8 @@ export default async function plugin(bb: BbPluginApi) {
       .map((item) => ({ ...item, text: item.text.split(/\r?\n/, 1)[0]?.slice(0, 180) ?? "" }));
   }
 
-  bb.agents.contributeInstructions(({ threadId }) => {
+  /** The same text BB appends to the thread's instructions at session start. */
+  function instructionsText(threadId: string) {
     const names = new Map(roster.roles.map((r) => [r.id, r.name]));
     const own = threadId ? rolesForThread(roster.roles, threadId) : [];
     const instructions = instructionsFor(
@@ -714,6 +715,37 @@ export default async function plugin(bb: BbPluginApi) {
     return threadId && reception.enabledFor(threadId)
       ? instructions + "\nПриёмная ждёт отчёты твоих подтредов. Посмотреть очередь: `bb agent-roster reception`. Принять письмо: `bb agent-roster accept <id>`. Строка «В приёмной» сообщает об ожидающих. Выбирай, когда их принять."
       : instructions;
+  }
+  bb.agents.contributeInstructions(({ threadId }) => instructionsText(threadId));
+
+  // ---------- 0.6.2: a live session keeps the instructions it started with ----------
+  // BB rebuilds contributed instructions only when a provider session starts. A thread
+  // made an orchestrator (or stripped of it) mid-session gets the change once, in its queue.
+  const NOTICE_KEY = "reception-notice";
+  async function syncRoleNotices() {
+    if (!reception.isReady()) return; // group roles resolve their thread only after the first refresh
+    const seen = (await bb.storage.kv.get<Record<string, "on" | "off">>(NOTICE_KEY)) ?? {};
+    const active = new Set(reception.activeThreads());
+    for (const id of new Set([...active, ...Object.keys(seen)])) {
+      const on = active.has(id);
+      if (on ? seen[id] === "on" : seen[id] !== "on") continue;
+      const text = on
+        ? `[Агенты] Тебе назначена роль оркестратора с Приёмной. Текущий сеанс начат раньше, поэтому повторяю правила из инструкций:\n\n${instructionsText(id)}`
+        : "[Агенты] Роль оркестратора с Приёмной с этого треда снята. Правила оркестратора и Приёмной из прежних инструкций больше не действуют: отчёты подтредов снова приходят сразу.";
+      try {
+        await bb.sdk.threads.send({ threadId: id, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] });
+        seen[id] = on ? "on" : "off";
+        await bb.storage.kv.set(NOTICE_KEY, seen);
+      } catch { /* the next pass retries */ }
+    }
+  }
+  bb.background.service("role-notice", {
+    async start(signal) {
+      while (!signal.aborted) {
+        await syncRoleNotices().catch(() => undefined);
+        await new Promise((resolve) => { const t = setTimeout(resolve, 60_000); signal.addEventListener("abort", () => { clearTimeout(t); resolve(undefined); }, { once: true }); });
+      }
+    },
   });
 
   // ---------- CLI ----------
