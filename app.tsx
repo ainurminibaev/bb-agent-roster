@@ -15,7 +15,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { ReceptionPanel, useReception } from "./reception-ui";
+import { RECEPTION_TAB, ReceptionAction, ReceptionComposerAction, ReceptionPanel, useReception, useReceptionSummary } from "./reception-ui";
 import type { rpcContract } from "./server";
 import {
   type Binding,
@@ -85,6 +85,9 @@ function useRosterSync(): Rpc {
     return () => window.clearInterval(timer);
   }, [reload]);
   useRealtime(CHANGED, reload);
+  useRealtime("reception-changed", () => {
+    if (getState().iconMarks) void (inflight ?? Promise.resolve()).then(reload);
+  });
   return rpc;
 }
 
@@ -766,6 +769,7 @@ function RoleCard({ role, rows }: { role: ResolvedRole; rows: { rows: Row[]; byI
   const allRoles = useRoles() ?? [];
   const [details, setDetails] = useState<{ activity: string | null; model: string | null; providerId: string | null; lastActiveAt: number | null } | null>(null);
   const threadId = role.active.kind === "thread" ? role.active.threadId : null;
+  const reception = useReceptionSummary(role.kind === "orchestrator" && role.boxEnabled !== false ? threadId : null);
   useEffect(() => {
     if (!threadId) return;
     let live = true;
@@ -782,6 +786,7 @@ function RoleCard({ role, rows }: { role: ResolvedRole; rows: { rows: Row[]; byI
   return (
     <div data-agent-roster-card="" className="flex flex-col gap-2 text-xs">
       <div className="flex items-center gap-2 text-sm font-medium"><RoleIcon role={role} /><span className="truncate">{role.name}</span><span className="text-xs font-normal text-muted-foreground">{KIND_LABEL[role.kind]}{role.primary ? " · главная" : ""}</span></div>
+      {reception && <p>{reception.label}</p>}
       <dl className="flex flex-col gap-1">
         {fact("Отвечает за", role.responsibility)}
         {fact("Подчиняется", role.parentName ?? "владельцу")}
@@ -1342,10 +1347,14 @@ function useBadge() {
 function RoleMark({ thread, data }: ExperimentalThreadRowMetadataProps<ResolvedRole[] | null>) {
   const iconMarks = useStore((s) => s.iconMarks);
   const mark = data ? rowMarkFor(data, thread.id) : null;
+  const hasReception = data?.some((role) => role.kind === "orchestrator" && role.boxEnabled !== false
+    && role.active.kind === "thread" && role.active.threadId === thread.id);
+  const reception = useReceptionSummary(!iconMarks && hasReception ? thread.id : null);
+  const tooltip = reception && mark ? `${mark.label}\n${reception.label}` : mark?.label;
   // Machine Tabs already shows the role on the thread icon: one mark per row.
   if (!mark || iconMarks) return null;
   return (
-    <span data-agent-roster-mark="" data-tone={mark.tone} data-reserve={mark.reserve ? "" : undefined} role="img" aria-label={mark.label} title={mark.label}
+    <span data-agent-roster-mark="" data-tone={mark.tone} data-reserve={mark.reserve ? "" : undefined} role="img" aria-label={tooltip} title={tooltip}
       className={cn("inline-flex items-center", mark.tone === "neutral" && "text-muted-foreground", mark.reserve && "opacity-45")}
       style={mark.tone === "accent" ? { color: GOLD } : undefined}>
       <Icon name={mark.glyph === "link" ? "agent-roster/external" : "agent-roster/crown"} className="size-3" />
@@ -1375,14 +1384,29 @@ export default definePluginApp((app) => {
   });
 
   app.slots.experimental_tab({
-    id: "reception",
+    ...RECEPTION_TAB,
     title: "Приёмная",
     icon: "agent-roster/roster",
-    context: { kind: "thread" },
-    availability: "fixed",
     useVisible: ({ threadId }) => useReception(threadId).data?.enabled === true,
     component: ReceptionPanel,
   });
+  // BB 0.51 still exposes this compatibility slot. Newer hosts may remove it.
+  const slots = app.slots as typeof app.slots & {
+    experimental_threadHeaderAction?: (registration: {
+      id: string;
+      title: string;
+      component: React.ComponentType<{ threadId: string }>;
+    }) => void;
+  };
+  if (slots.experimental_threadHeaderAction) {
+    slots.experimental_threadHeaderAction({ id: "reception", title: "Приёмная", component: ReceptionAction });
+  } else {
+    app.composer.customize({
+      id: "reception",
+      scopes: ["thread"],
+      actions: [{ id: "open-reception", component: ReceptionComposerAction }],
+    });
+  }
   app.slots.experimental_appOverlay({ id: "roster", component: RosterOverlay });
 
   app.slots.navPanel({

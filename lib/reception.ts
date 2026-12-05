@@ -3,6 +3,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { BbPluginApi, MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { Role } from "../model";
+import { receptionSummary } from "./reception-summary";
 
 type ThreadQueuedMessage = MessageDispatchHookContext["queuedMessages"][number];
 type ThreadResponse = MessageDispatchHookContext["thread"];
@@ -415,5 +416,19 @@ export function createReception(
       remember({ ...child, parentThreadId: newId });
     }
   }
-  return { view, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
+  function summaryFor(threadId: string) {
+    const key = keyOf(threadId);
+    if (!key) return null;
+    try {
+      const waiting = database().prepare(`SELECT letter FROM reception_letter WHERE role = ?
+        AND json_extract(letter, '$.state') IN ('ждёт', 'доставляется') ORDER BY at DESC, id DESC`)
+        .all(key).map((row) => parse(row)!);
+      return receptionSummary(waiting);
+    } catch (error) {
+      report(error);
+      return null;
+    }
+  }
+
+  return { view, summaryFor, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
 }

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
-import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_useAppPanel, useBbNavigate, useComposer, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ReceptionLetter } from "./lib/reception";
+import { isWaiting, receptionSummary } from "./lib/reception-summary";
 import { stripServiceTags } from "./model";
 import type { rpcContract } from "./server";
 
 type Reception = { enabled: boolean; letters: ReceptionLetter[] };
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
 
-export function useReception(threadId: string) {
+export const RECEPTION_TAB = { id: "reception", context: { kind: "thread" }, availability: "fixed" } as const;
+
+export function useReception(threadId: string | null) {
   const rpc = useRpc<typeof rpcContract>();
   const [result, setResult] = useState<{ threadId: string; data?: Reception; error?: boolean }>();
   const [revision, setRevision] = useState(0);
@@ -15,6 +18,7 @@ export function useReception(threadId: string) {
   useRealtime("reception-changed", reload);
   useRealtime("roster-changed", reload);
   useEffect(() => {
+    if (!threadId) return;
     let current = true;
     void rpc.call("reception_view", { threadId }).then(
       (data) => { if (current) setResult({ threadId, data }); },
@@ -23,6 +27,32 @@ export function useReception(threadId: string) {
     return () => { current = false; };
   }, [rpc, threadId, revision]);
   return { ...(result?.threadId === threadId ? result : {}), reload };
+}
+
+export function useReceptionSummary(threadId: string | null) {
+  const { data } = useReception(threadId);
+  return data?.enabled ? receptionSummary(data.letters) : null;
+}
+
+export function ReceptionAction({ threadId }: { threadId: string }) {
+  const panel = experimental_useAppPanel();
+  const summary = useReceptionSummary(threadId);
+  if (!summary) return null;
+  return (
+    <button type="button" title={summary.buttonLabel} aria-label={summary.buttonLabel}
+      className="relative inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      onClick={() => panel.openTab({ tab: RECEPTION_TAB })}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="size-4" aria-hidden="true">
+        <path d="M22 12h-6l-2 3h-4l-2-3H2m3.45-6.89L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z" />
+      </svg>
+      {summary.count > 0 && <span aria-hidden="true" className="absolute -right-0.5 top-0 text-[9px] leading-none tabular-nums">{summary.count}</span>}
+    </button>
+  );
+}
+
+export function ReceptionComposerAction() {
+  const { scope } = useComposer();
+  return scope.kind === "thread" ? <ReceptionAction threadId={scope.threadId} /> : null;
 }
 
 export function ReceptionPanel({ threadId }: { threadId: string }) {
@@ -46,8 +76,8 @@ export function ReceptionPanel({ threadId }: { threadId: string }) {
   );
   if (!data) return <p role="status" className="text-sm text-muted-foreground">Загружаем переписку…</p>;
   if (!data.enabled) return <p className="text-sm text-muted-foreground">Приёмная выключена.</p>;
-  const waiting = data.letters.filter((letter) => letter.state === "ждёт" || letter.state === "доставляется");
-  const history = data.letters.filter((letter) => letter.state !== "ждёт" && letter.state !== "доставляется");
+  const waiting = data.letters.filter(isWaiting);
+  const history = data.letters.filter((letter) => !isWaiting(letter));
 
   function letters(items: ReceptionLetter[]) {
     return (
