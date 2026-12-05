@@ -3,6 +3,7 @@
 // short per-thread hint. Rules live in model.ts.
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { createReception, receptionEnabled, receptionLetter } from "./lib/reception";
 import { createInstaller } from "./lib/install-server";
 import type { FormField } from "./lib/install";
 import { agentsMdSection, appendSection, hasSection, ORCHESTRATOR_RULES, rolePointer } from "./orchestrator-rules";
@@ -74,6 +75,7 @@ const roleInput = z.object({
   primary: z.boolean().optional(),
   /** Orchestrator rules switch; omitted → on for a new orchestrator, unchanged for an existing role. */
   rulesEnabled: z.boolean().optional(),
+  boxEnabled: z.boolean().optional(),
   /** Keep the active thread's title "Name — project"; omitted → on for an orchestrator, off for an agent, unchanged when the kind stays. */
   manageTitle: z.boolean().optional(),
   /** Addresses of an installed employee; omitted → unchanged. */
@@ -97,6 +99,7 @@ const roleSchema = z.object({
   binding: bindingSchema,
   primary: z.boolean(),
   rulesEnabled: z.boolean(),
+  boxEnabled: z.boolean().optional(),
   manageTitle: z.boolean(),
   links: z.array(z.object({ kind: z.string(), url: z.string().nullable(), bot: z.string().nullable() })).default([]),
   createdAt: z.number(),
@@ -114,6 +117,10 @@ export const rpcContract = defineRpcContract({
     output: z.object({ roles: z.array(resolvedSchema), launchDocUrl: z.string().nullable(), iconMarks: z.boolean().optional(), blockLimit: z.number().optional() }),
   },
   roster_upsert: { input: roleInput, output: roleSchema },
+  reception_view: {
+    input: z.object({ threadId: z.string().max(64) }),
+    output: z.object({ enabled: z.boolean(), letters: z.array(receptionLetter) }),
+  },
   install_machines: { input: z.null(), output: z.object({ machines: z.array(z.object({ id: z.string(), name: z.string(), connected: z.boolean() })) }) },
   install_describe: { input: z.object({ hostId: z.string().max(64) }), output: z.any() },
   install_start: {
@@ -209,6 +216,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   let roster: Roster = parseRoster(await bb.storage.kv.get<unknown>(STORAGE_KEY));
   let writing: Promise<unknown> = Promise.resolve();
+  const reception = createReception(bb, () => roster.roles, async () => {
+    const active = await resolveAll({ ...roster, roles: roster.roles.filter((role) => receptionEnabled(role) && role.binding.mode === "group") });
+    return new Map(active.flatMap((role) => role.active.kind === "thread" ? [[role.id, role.active.threadId]] : []));
+  });
 
   /** Serialized read-modify-write: concurrent CLI and UI edits do not lose each other. */
   function mutate<T>(change: (draft: Roster) => { roster: Roster; result: T }): Promise<T> {
@@ -219,6 +230,8 @@ export default async function plugin(bb: BbPluginApi) {
       const before = await targetsOf(fresh).catch(() => new Map<string, TitleTarget>());
       await bb.storage.kv.set(STORAGE_KEY, clean);
       roster = clean;
+      const boxes = (of: Roster) => JSON.stringify(of.roles.filter(receptionEnabled).map((role) => [role.id, role.binding]));
+      if (boxes(fresh) !== boxes(clean)) await reception.changed().catch(() => undefined);
       await syncTitles(before, clean).catch(() => undefined);
       bb.realtime.publish(CHANGED, { count: clean.roles.length });
       void resolveAll().then(syncIconMarks).catch(() => undefined);
@@ -362,6 +375,8 @@ export default async function plugin(bb: BbPluginApi) {
       binding,
       primary: input.primary ?? (existing ? existing.primary : false),
       rulesEnabled: input.kind === "orchestrator" && (input.rulesEnabled ?? (existing ? existing.rulesEnabled : true)),
+      ...(input.kind === "orchestrator" && (input.boxEnabled ?? existing?.boxEnabled) !== undefined
+        ? { boxEnabled: input.boxEnabled ?? existing?.boxEnabled } : {}),
       // Kept "Name — project" title: on by default for an orchestrator, off for an agent; never for an external one.
       manageTitle: input.kind !== "external" && (input.manageTitle ?? (existing && existing.kind === input.kind ? existing.manageTitle : input.kind === "orchestrator")),
       links: input.links ? parseLinks(input.links) : existing ? existing.links : [],
@@ -389,14 +404,21 @@ export default async function plugin(bb: BbPluginApi) {
       return { roster: next, result: removed !== null };
     });
   }
-  function moveThread(id: string, threadId: string, replace: string | null): Promise<Role> {
+  async function moveThread(id: string, threadId: string, replace: string | null): Promise<Role> {
     if (!isThreadId(threadId)) throw new Error(`Not a thread id: ${threadId}`);
-    return mutate((draft) => {
+    const moving = roster.roles.find((role) => role.id === id);
+    const origin = moving?.binding.mode === "pinned" ? moving.binding.threadId : replace;
+    const box = origin && reception.keyOf(origin);
+    if (origin && box) await reception.outgoing(origin, box).catch(() => undefined);
+    const { next, previous } = await mutate((draft) => {
       const role = draft.roles.find((r) => r.id === id);
       if (!role) throw new Error(`No role with id ${id}.`);
       const next = setRoleThread(role, threadId, replace, Date.now());
-      return { roster: { version: 1, roles: draft.roles.map((r) => (r.id === id ? next : r)) }, result: next };
+      const previous = role.binding.mode === "pinned" ? role.binding.threadId : replace;
+      return { roster: { version: 1, roles: draft.roles.map((r) => (r.id === id ? next : r)) }, result: { next, previous } };
     });
+    if (previous && receptionEnabled(next)) await reception.reparent(previous, threadId);
+    return next;
   }
 
   // ---------- 0.2: activity, quick message, archived executors ----------
@@ -614,6 +636,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { roles, launchDocUrl: isSafeUrl(current.launchDocUrl) ? current.launchDocUrl : null, iconMarks: marks, blockLimit: Number.isFinite(limit) && limit > 0 ? Math.min(limit, 50) : 5 };
     },
     roster_upsert: (input) => upsert(input),
+    reception_view: ({ threadId }) => reception.view(threadId),
     install_machines: async () => ({ machines: await installer.machines() }),
     install_describe: ({ hostId }) => installer.describe(hostId),
     install_start: async ({ hostId, fields, values }) => { const r = await installer.start(hostId, fields as FormField[], values); bb.realtime.publish(CHANGED, { reason: "install" }); return r; },
@@ -653,13 +676,33 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "agent_roster_reception",
+    description: "Показать письма в приёмной текущего треда или принять письмо по ID, «все», «все-сбой».",
+    presentation: { label: { pending: "Открываю приёмную", completed: "Приёмная" } },
+    parameters: z.object({ accept: z.string().optional() }),
+    async execute(input, ctx) {
+      if (!ctx.threadId) throw new Error("Открой приёмную из треда оркестратора.");
+      return JSON.stringify(input.accept ? await reception.accept(ctx.threadId, input.accept) : await waiting(ctx.threadId));
+    },
+  });
+
+  async function waiting(threadId: string) {
+    const { letters } = await reception.view(threadId);
+    return letters.filter((item) => item.state === "ждёт" || item.state === "доставляется")
+      .map((item) => ({ ...item, text: item.text.split(/\r?\n/, 1)[0]?.slice(0, 180) ?? "" }));
+  }
+
   bb.agents.contributeInstructions(({ threadId }) => {
     const names = new Map(roster.roles.map((r) => [r.id, r.name]));
     const own = threadId ? rolesForThread(roster.roles, threadId) : [];
-    return instructionsFor(
+    const instructions = instructionsFor(
       own.map((r) => ({ ...r, active: { kind: "none" }, parentName: r.parentId ? names.get(r.parentId) ?? null : null })),
       { rules: ORCHESTRATOR_RULES, pointer: rolePointer },
     );
+    return threadId && reception.enabledFor(threadId)
+      ? instructions + "\nПриёмная ждёт отчёты твоих подтредов. Посмотреть очередь: `bb agent-roster reception`. Принять письмо: `bb agent-roster accept <id>`. Строка «В приёмной» сообщает об ожидающих. Выбирай, когда их принять."
+      : instructions;
   });
 
   // ---------- CLI ----------
@@ -690,6 +733,7 @@ export default async function plugin(bb: BbPluginApi) {
     "bridge-topic": { type: "integer", min: 0, max: 2 ** 31, description: "Topic number of the bridge pair that names the active thread" },
     url: { type: "string", description: "Link for an external employee (http/https)" },
     primary: { type: "enum", values: ["on", "off"], description: "The one main record (gold crown); on clears it from the previous main record" },
+    box: { type: "enum", values: ["on", "off"], description: "Приёмная оркестратора (по умолчанию включена)" },
     rules: { type: "enum", values: ["on", "off"], description: "Orchestrator only: shared orchestrator rules in its thread (default on for a new orchestrator)" },
     title: { type: "enum", values: ["on", "off"], description: "Keep the active thread's title «Name — project» (default on for an orchestrator, off for an agent)" },
     json: { type: "boolean", description: "Machine-readable output" },
@@ -697,7 +741,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   type RoleOpts = {
     name?: string; kind?: RoleKind; about?: string; icon?: string; parent?: string; project?: string;
-    thread?: string; threads?: string[]; "bridge-topic"?: number; url?: string; primary?: "on" | "off"; rules?: "on" | "off"; title?: "on" | "off";
+    thread?: string; threads?: string[]; "bridge-topic"?: number; url?: string; primary?: "on" | "off"; rules?: "on" | "off"; box?: "on" | "off"; title?: "on" | "off";
   };
   function bindingFrom(o: RoleOpts, base: Binding | null, ctxThread: string | undefined): Binding {
     if (o.url !== undefined) return { mode: "external", url: o.url };
@@ -726,6 +770,29 @@ export default async function plugin(bb: BbPluginApi) {
           return out(input.options.json, listJson(roles), formatList(roles));
         },
       }),
+      reception: cliCommand({
+        summary: "Показать ожидающие письма текущего треда",
+        options: { json: roleOptions.json },
+        async run(input, ctx) {
+          const letters = await waiting(threadArg("current", ctx.threadId));
+          const lines = letters.map((item) => [
+            item.id, item.people.map((person) => person.name).join(", "), item.label,
+            `${Math.max(0, Math.floor((Date.now() - item.at) / 60_000))} мин`, item.text,
+          ].join(" · "));
+          return out(input.options.json, letters, lines.join("\n") || "В приёмной пусто.");
+        },
+      }),
+      accept: cliCommand({
+        summary: "Принять письмо по ID, «все», «все-сбой»",
+        positionals: [{ name: "letter", description: "ID письма или выбор", required: true }],
+        options: { json: roleOptions.json },
+        async run(input, ctx) {
+          try {
+            const letters = await reception.accept(threadArg("current", ctx.threadId), input.positionals.letter);
+            return out(input.options.json, letters, letters.map((item) => `${item.id} · ${item.people.map((person) => person.name).join(", ")}\n${item.text}`).join("\n\n") || "Нет ожидающих писем по этому выбору.");
+          } catch (error) { return fail(error); }
+        },
+      }),
       add: cliCommand({
         summary: "Add a role",
         options: { ...roleOptions, name: { ...roleOptions.name, required: true }, kind: { ...roleOptions.kind, default: "agent" } },
@@ -738,6 +805,7 @@ export default async function plugin(bb: BbPluginApi) {
               binding: bindingFrom(o, o.kind === "external" ? { mode: "external", url: "" } : null, ctx.threadId),
               ...(o.primary ? { primary: o.primary === "on" } : {}),
               ...(o.rules ? { rulesEnabled: o.rules === "on" } : {}),
+              ...(o.box ? { boxEnabled: o.box === "on" } : {}),
               ...(o.title ? { manageTitle: o.title === "on" } : {}),
             });
             return out(o.json, role, `Added ${role.name} (${KIND_LABEL[role.kind]}), id ${role.id}.`);
@@ -760,6 +828,7 @@ export default async function plugin(bb: BbPluginApi) {
               binding: bindingFrom(o, role.binding, ctx.threadId),
               ...(o.primary ? { primary: o.primary === "on" } : {}),
               ...(o.rules ? { rulesEnabled: o.rules === "on" } : {}),
+              ...(o.box ? { boxEnabled: o.box === "on" } : {}),
               ...(o.title ? { manageTitle: o.title === "on" } : {}),
             });
             return out(o.json, next, `Updated ${next.name}.`);

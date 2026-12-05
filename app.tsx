@@ -15,6 +15,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
+import { ReceptionPanel, useReception } from "./reception-ui";
 import type { rpcContract } from "./server";
 import {
   type Binding,
@@ -967,6 +968,7 @@ interface Draft {
   url: string;
   primary: boolean;
   rulesEnabled: boolean;
+  boxEnabled: boolean;
   /** Keep the thread title «Name — project»; null — not touched in the dialog (default by kind). */
   manageTitle: boolean | null;
 }
@@ -978,6 +980,7 @@ function draftFor(request: DialogRequest, roles: ResolvedRole[]): Draft | null {
       bindMode: "pinned", threadId: request.threadId ?? "", threadIds: "", bridgeTopicId: "", url: "",
       primary: false,
       rulesEnabled: true,
+      boxEnabled: true,
       manageTitle: null,
     };
   }
@@ -994,6 +997,7 @@ function draftFor(request: DialogRequest, roles: ResolvedRole[]): Draft | null {
     url: b.mode === "external" ? b.url : "",
     primary: role.primary,
     rulesEnabled: role.rulesEnabled,
+    boxEnabled: role.boxEnabled !== false,
     manageTitle: null,
   };
 }
@@ -1063,7 +1067,7 @@ export function RoleDialog() {
         projectId: draft.projectId,
         binding: bindingOf(draft),
         primary: draft.primary,
-        ...(draft.kind === "orchestrator" ? { rulesEnabled: draft.rulesEnabled } : {}),
+        ...(draft.kind === "orchestrator" ? { rulesEnabled: draft.rulesEnabled, boxEnabled: draft.boxEnabled } : {}),
         ...(draft.manageTitle !== null && draft.kind !== "external" ? { manageTitle: draft.manageTitle } : {}),
       });
       await refresh(rpc);
@@ -1129,6 +1133,12 @@ export function RoleDialog() {
               <label className="flex items-start gap-2 text-sm" data-agent-roster-rules="">
                 <input type="checkbox" className="mt-0.5" checked={draft.rulesEnabled} onChange={(e) => patch({ rulesEnabled: e.target.checked })} />
                 <span>Общие правила оркестратора<span className="block text-xs text-muted-foreground">Короткий текст роли из плагина в инструкции треда и указатель на раздел роли в AGENTS.md проекта.</span></span>
+              </label>
+            ) : null}
+            {draft.kind === "orchestrator" ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" className="mt-0.5" checked={draft.boxEnabled} onChange={(e) => patch({ boxEnabled: e.target.checked })} />
+                <span>Приёмная<span className="block text-xs text-muted-foreground">Сообщения подтредов ждут, пока оркестратор их примет.</span></span>
               </label>
             ) : null}
             {draft.kind !== "external" ? (
@@ -1364,6 +1374,15 @@ export default definePluginApp((app) => {
     },
   });
 
+  app.slots.experimental_tab({
+    id: "reception",
+    title: "Приёмная",
+    icon: "agent-roster/roster",
+    context: { kind: "thread" },
+    availability: "fixed",
+    useVisible: ({ threadId }) => useReception(threadId).data?.enabled === true,
+    component: ReceptionPanel,
+  });
   app.slots.experimental_appOverlay({ id: "roster", component: RosterOverlay });
 
   app.slots.navPanel({

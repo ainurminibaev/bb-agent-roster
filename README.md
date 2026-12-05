@@ -188,6 +188,18 @@ The list JSON (format 1) carries `managesTitle` for every role.
   would raise `formatVersion`. `tests/server.test.ts` pins this.
 
 
+## Приёмная
+
+У действующего треда оркестратора сообщения от его прямых подтредов и их
+системные уведомления ждут в очереди BB. Во вкладке «Приёмная» справа видны
+ожидающие, принятые и исходящие сообщения. Переключатель есть в форме роли
+и в CLI (`bb agent-roster update <роль> --box off`).
+
+Из треда оркестратора `bb agent-roster reception` показывает очередь.
+`bb agent-roster accept <id>` возвращает выбранное письмо. Также доступны
+`accept все-сбой` и `accept все`. Снятие роли и выключение Приёмной
+возвращают ожидающие сообщения в обычную доставку.
+
 ## Install
 
 ```sh

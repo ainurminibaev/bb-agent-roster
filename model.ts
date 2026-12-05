@@ -56,6 +56,7 @@ export interface Role {
   primary: boolean;
   /** Orchestrator only: the shared orchestrator rules go into its thread. Absent in old data → off. */
   rulesEnabled: boolean;
+  boxEnabled?: boolean;
   /**
    * The plugin keeps the active thread's title as "Name — project". Absent in old data →
    * on for an orchestrator, off for an agent (its platform or bridge names its threads)
@@ -162,6 +163,7 @@ export function parseRoster(raw: unknown): Roster {
       binding: parseBinding(r.binding, kind),
       primary: r.primary === true,
       rulesEnabled: kind === "orchestrator" && r.rulesEnabled === true,
+      ...(typeof r.boxEnabled === "boolean" ? { boxEnabled: kind === "orchestrator" && r.boxEnabled } : {}),
       manageTitle: kind !== "external" && (typeof r.manageTitle === "boolean" ? r.manageTitle : kind === "orchestrator"),
       links: parseLinks(r.links),
       createdAt: num(r.createdAt, 0),
