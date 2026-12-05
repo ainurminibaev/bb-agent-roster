@@ -12,6 +12,7 @@
     "branding": {
       "icon": "./icons/roster.svg",
       "experimental_icons": {
+        "reception": "./icons/reception.svg",
         "roster": "./icons/roster.svg",
         "crown": "./icons/crown.svg",
         "agent": "./icons/agent.svg",
