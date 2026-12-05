@@ -125,6 +125,26 @@ describe("sidebar placement", () => {
     expect(off.container.querySelectorAll("[data-agent-roster-mark]")).toHaveLength(0);
     off.lifecycle.unmount();
   });
+  it("adds the reception tooltip through the summary RPC alone", async () => {
+    const mark = app.threadRowMetadata[0]!;
+    const label = "В приёмной 2: Исполнитель А, Исполнитель Б";
+    const slot = renderSlot(mark, { thread: { id: "thr_site" }, data: ROLES } as never, {
+      experimental_rpcContract: rpcContract,
+      rpc: {
+        reception_summary: () => ({ enabled: true, count: 2, label, buttonLabel: "Приёмная: 2 ждут" }),
+      },
+    });
+    try {
+      await waitFor(() => {
+        expect(slot.container.querySelector("[data-agent-roster-mark]")?.getAttribute("title")).toBe(`Site — оркестратор\n${label}`);
+      });
+      expect(slot.inspection.rpcCalls.map(({ method }) => method)).toEqual(["reception_summary"]);
+      expect(slot.container.textContent).toBe("");
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
 });
 
 describe("block, page, dialog", () => {

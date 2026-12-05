@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
-import { makeMessageDispatchHookContext, makeQueueEntry } from "@get-bb/plugin-sdk/testing";
+import { describe, expect, it, vi } from "vitest";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { receptionDecision, receptionEnabled, receptionNoticeDue } from "../lib/reception";
 import { parseRoster } from "../model";
+import plugin, { STORAGE_KEY } from "../server";
 
 const pluginId = "agent-roster";
 const role = "coordinator:1";
@@ -78,5 +79,106 @@ describe("Приёмная: сигналы", () => {
     expect(receptionNoticeDue(975_000, 100_000, 75_000, true)).toBe(true);
     expect(receptionNoticeDue(374_999, 100_000, 75_000, false)).toBe(false);
     expect(receptionNoticeDue(375_000, 100_000, 75_000, false)).toBe(true);
+  });
+});
+
+async function readHarness(childCount: number) {
+  const children = Array.from({ length: childCount }, (_, index) =>
+    makeThreadResponse({ id: `thr_executor_${index}`, parentThreadId: parent, title: `Исполнитель ${index}` }));
+  const eventsList = vi.fn(async () => []);
+  const queueList = vi.fn(async () => []);
+  const host = createFakePluginHost({
+    pluginId,
+    sdk: {
+      threads: {
+        list: async ({ archived }: { archived: boolean }) => archived ? [] : children,
+        queue: { list: queueList },
+        events: { list: eventsList },
+      },
+    },
+  });
+  const { behavior, lifecycle } = host.harness;
+  await host.bb.storage.kv.set(STORAGE_KEY, { version: 1, roles: [{
+    id: "coordinator", name: "Оркестратор", kind: "orchestrator", createdAt: 1,
+    binding: { mode: "pinned", threadId: parent },
+  }] });
+  await plugin(host.bb);
+  const service = behavior.runService("reception");
+  try {
+    await vi.waitFor(() => expect(queueList).toHaveBeenCalledTimes(2));
+  } catch (error) {
+    await lifecycle.dispose();
+    throw error;
+  }
+  return { host, behavior, lifecycle, service, children, eventsList };
+}
+
+describe("Приёмная: чтение", () => {
+  it("uses zero event reads for summaries and at most one scan per 30 s across panel reads and ten reception events", async () => {
+    const { host, behavior, lifecycle, service, children, eventsList } = await readHarness(20);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const summary = () => behavior.callRpc("reception_summary", { threadId: parent });
+    const view = () => behavior.callRpc("reception_view", { threadId: parent });
+    try {
+      expect(await summary()).toMatchObject({ enabled: true, count: 0 });
+      expect(eventsList).not.toHaveBeenCalled();
+      const reads = [view(), view()];
+      for (let index = 0; index < 10; index++) {
+        const entry = makeQueueEntry({
+          id: `mail-${index}`, threadId: parent, senderThreadId: children[index]!.id,
+          initiator: "agent", waitingOn: { kind: "plugin", pluginId, reason: `В приёмной · ${role}` },
+          content: [{ type: "text", text: "[застрял] Тестовое письмо", mentions: [] }],
+        });
+        expect((await behavior.emitThreadEvent("message.queued", { entry })).errors).toEqual([]);
+        expect(await summary()).toMatchObject({ enabled: true, count: index + 1 });
+        reads.push(view());
+      }
+      const views = await Promise.all(reads);
+      expect(views.at(-1)).toMatchObject({ letters: expect.arrayContaining([expect.objectContaining({ label: "застрял", state: "ждёт" })]) });
+      expect(host.harness.inspection.realtimeSignals.filter(({ channel }) => channel === "reception-changed")).toHaveLength(10);
+      expect(eventsList).toHaveBeenCalledTimes(20);
+      clock.mockReturnValue(start + 29_999);
+      await view();
+      await summary();
+      expect(eventsList).toHaveBeenCalledTimes(20);
+      clock.mockReturnValue(start + 30_000);
+      await Promise.all([view(), view()]);
+      expect(eventsList).toHaveBeenCalledTimes(40);
+    } finally {
+      clock.mockRestore();
+      service.controller.abort();
+      await service.done;
+      await lifecycle.dispose();
+    }
+  });
+
+  it("returns all waiting letters, the newest 200 history entries, and migrates legacy labels on read", async () => {
+    const { host, behavior, lifecycle, service, eventsList } = await readHarness(0);
+    try {
+      const insert = host.bb.storage.database().prepare("INSERT INTO reception_letter(id, role, at, letter) VALUES (?, ?, ?, ?)");
+      function seed(id: string, at: number, state: string, label = "сообщение") {
+        insert.run(id, role, at, JSON.stringify({ id, threadId: parent, at, state, label, people: [], text: "Письмо" }));
+      }
+      for (let n = 0; n < 202; n++) seed(`seen-${n}`, n, "принято");
+      seed("waiting-old", -10, "ждёт", "ждёт");
+      seed("in-delivery-old", -20, "доставляется");
+      expect(await behavior.callRpc("reception_summary", { threadId: parent })).toMatchObject({ enabled: true, count: 2 });
+      expect(await behavior.callRpc("reception_summary", { threadId: outside })).toMatchObject({ enabled: false, count: 0 });
+      expect(eventsList).not.toHaveBeenCalled();
+      const result = await behavior.callRpc("reception_view", { threadId: parent }) as {
+        letters: { id: string; label: string }[];
+        historyTruncated: boolean;
+      };
+      expect(result.historyTruncated).toBe(true);
+      expect(result.letters.map(({ id }) => id)).toEqual([
+        "waiting-old", "in-delivery-old", ...Array.from({ length: 200 }, (_, index) => `seen-${201 - index}`),
+      ]);
+      expect(result.letters[0]?.label).toBe("застрял");
+    } finally {
+      service.controller.abort();
+      await service.done;
+      await lifecycle.dispose();
+    }
   });
 });

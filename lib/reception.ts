@@ -9,6 +9,9 @@ type ThreadQueuedMessage = MessageDispatchHookContext["queuedMessages"][number];
 type ThreadResponse = MessageDispatchHookContext["thread"];
 
 export const RECEPTION_CHANGED = "reception-changed";
+const VIEW_SCAN_INTERVAL_MS = 30_000;
+const VIEW_HISTORY_LIMIT = 200;
+const WAITING_STATES_SQL = "('ждёт', 'доставляется')";
 const HOLD = "В приёмной · ";
 const FIRST_NOTICE_MS = 75_000;
 const BUSY_NOTICE_MS = 15 * 60_000;
@@ -21,7 +24,7 @@ export const receptionLetter = z.object({
   people: z.array(z.object({ id: z.string(), name: z.string() })),
   text: z.string(),
   at: z.number(),
-  label: z.enum(["сообщение", "вопрос", "сбой", "ждёт", "готово"]),
+  label: z.enum(["сообщение", "вопрос", "сбой", "застрял", "готово"]),
   state: z.enum(["ждёт", "доставляется", "принято", "доставлено", "удалено", "отправлено"]),
   copyThreadId: z.string().optional(),
   copyId: z.string().optional(),
@@ -55,14 +58,14 @@ function labelFor(row: ThreadQueuedMessage, text: string): ReceptionLetter["labe
     case "child-completed": return "готово";
     case "child-failed":
     case "child-interrupted": return "сбой";
-    case "child-needs-attention": return "ждёт";
+    case "child-needs-attention": return "застрял";
     case "child-outcome-batch": {
       const subject = row.systemNotice.subject;
       return subject && "outcomes" in subject && subject.outcomes?.some((outcome) => outcome.status !== "completed") ? "сбой" : "готово";
     }
     default:
       if (/^\s*\[вопрос\]/iu.test(text)) return "вопрос";
-      if (/^\s*\[застрял\]/iu.test(text)) return "ждёт";
+      if (/^\s*\[застрял\]/iu.test(text)) return "застрял";
       return "сообщение";
   }
 }
@@ -151,7 +154,15 @@ export function createReception(
     }
     return db;
   }
-  const parse = (row: unknown) => row ? receptionLetter.parse(JSON.parse((row as { letter: string }).letter)) : undefined;
+  function parse(row: unknown) {
+    if (!row) return undefined;
+    const letter = JSON.parse((row as { letter: string }).letter);
+    if (letter?.label === "ждёт") letter.label = "застрял";
+    return receptionLetter.parse(letter);
+  }
+  function publicLetter({ copyToken, ...letter }: ReceptionLetter) {
+    return letter;
+  }
   const read = (id: string) => parse(database().prepare("SELECT letter FROM reception_letter WHERE id = ?").get(id));
   function store(key: string, letter: ReceptionLetter) {
     database().prepare(`INSERT INTO reception_letter(id, role, at, letter) VALUES (?, ?, ?, ?)
@@ -319,12 +330,41 @@ export function createReception(
     }
   }
 
+  const lastViewScan = new Map<string, number>();
+  const viewScans = new Map<string, Promise<void>>();
+  function scanForView(threadId: string, key: string) {
+    if (!ready) return;
+    const running = viewScans.get(key);
+    if (running) return running;
+    const now = Date.now();
+    const last = lastViewScan.get(key);
+    if (last !== undefined && now - last < VIEW_SCAN_INTERVAL_MS) return;
+    lastViewScan.set(key, now);
+    const scan = outgoing(threadId, key).catch(report).finally(() => viewScans.delete(key));
+    viewScans.set(key, scan);
+    return scan;
+  }
+
+  function waitingLetters(key: string) {
+    return database().prepare(`SELECT letter FROM reception_letter WHERE role = ?
+      AND json_extract(letter, '$.state') IN ${WAITING_STATES_SQL} ORDER BY at DESC, id DESC`)
+      .all(key).map((row) => parse(row)!);
+  }
+
+  function waitingFor(threadId: string) {
+    const key = keyOf(threadId);
+    return key ? waitingLetters(key).map(publicLetter) : [];
+  }
+
   async function view(threadId: string) {
     const key = keyOf(threadId);
-    if (!key) return { enabled: false, letters: [] };
-    if (ready) await outgoing(threadId, key).catch(report);
-    const letters = history(key).map(({ copyToken, ...letter }) => letter);
-    return { enabled: true, letters };
+    if (!key) return { enabled: false, letters: [], historyTruncated: false };
+    await scanForView(threadId, key);
+    const recent = database().prepare(`SELECT letter FROM reception_letter WHERE role = ?
+      AND json_extract(letter, '$.state') NOT IN ${WAITING_STATES_SQL} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(key, VIEW_HISTORY_LIMIT + 1);
+    const letters = [...waitingLetters(key), ...recent.slice(0, VIEW_HISTORY_LIMIT).map((row) => parse(row)!)].map(publicLetter);
+    return { enabled: true, letters, historyTruncated: recent.length > VIEW_HISTORY_LIMIT };
   }
 
   let taking = Promise.resolve();
@@ -420,15 +460,12 @@ export function createReception(
     const key = keyOf(threadId);
     if (!key) return null;
     try {
-      const waiting = database().prepare(`SELECT letter FROM reception_letter WHERE role = ?
-        AND json_extract(letter, '$.state') IN ('ждёт', 'доставляется') ORDER BY at DESC, id DESC`)
-        .all(key).map((row) => parse(row)!);
-      return receptionSummary(waiting);
+      return receptionSummary(waitingLetters(key));
     } catch (error) {
       report(error);
       return null;
     }
   }
 
-  return { view, summaryFor, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
+  return { view, summaryFor, waitingFor, accept, changed, reparent, outgoing, keyOf, enabledFor: (threadId: string) => !!keyOf(threadId) };
 }

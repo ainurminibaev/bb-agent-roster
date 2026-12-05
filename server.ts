@@ -4,6 +4,7 @@
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createReception, receptionEnabled, receptionLetter } from "./lib/reception";
+import { receptionSummary } from "./lib/reception-summary";
 import { createInstaller } from "./lib/install-server";
 import type { FormField } from "./lib/install";
 import { agentsMdSection, appendSection, hasSection, ORCHESTRATOR_RULES, rolePointer } from "./orchestrator-rules";
@@ -117,9 +118,13 @@ export const rpcContract = defineRpcContract({
     output: z.object({ roles: z.array(resolvedSchema), launchDocUrl: z.string().nullable(), iconMarks: z.boolean().optional(), blockLimit: z.number().optional() }),
   },
   roster_upsert: { input: roleInput, output: roleSchema },
+  reception_summary: {
+    input: z.object({ threadId: z.string().max(64) }),
+    output: z.object({ enabled: z.boolean(), count: z.number().int().nonnegative(), label: z.string(), buttonLabel: z.string() }),
+  },
   reception_view: {
     input: z.object({ threadId: z.string().max(64) }),
-    output: z.object({ enabled: z.boolean(), letters: z.array(receptionLetter) }),
+    output: z.object({ enabled: z.boolean(), letters: z.array(receptionLetter), historyTruncated: z.boolean() }),
   },
   install_machines: { input: z.null(), output: z.object({ machines: z.array(z.object({ id: z.string(), name: z.string(), connected: z.boolean() })) }) },
   install_describe: { input: z.object({ hostId: z.string().max(64) }), output: z.any() },
@@ -639,7 +644,11 @@ export default async function plugin(bb: BbPluginApi) {
       return { roles, launchDocUrl: isSafeUrl(current.launchDocUrl) ? current.launchDocUrl : null, iconMarks: marks, blockLimit: Number.isFinite(limit) && limit > 0 ? Math.min(limit, 50) : 5 };
     },
     roster_upsert: (input) => upsert(input),
-    reception_view: ({ threadId }) => reception.view(threadId),
+    reception_summary: ({ threadId }) => {
+    const summary = reception.summaryFor(threadId);
+    return { enabled: summary !== null, ...(summary ?? receptionSummary([])) };
+  },
+  reception_view: ({ threadId }) => reception.view(threadId),
     install_machines: async () => ({ machines: await installer.machines() }),
     install_describe: ({ hostId }) => installer.describe(hostId),
     install_start: async ({ hostId, fields, values }) => { const r = await installer.start(hostId, fields as FormField[], values); bb.realtime.publish(CHANGED, { reason: "install" }); return r; },
@@ -686,13 +695,12 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({ accept: z.string().optional() }),
     async execute(input, ctx) {
       if (!ctx.threadId) throw new Error("Открой приёмную из треда оркестратора.");
-      return JSON.stringify(input.accept ? await reception.accept(ctx.threadId, input.accept) : await waiting(ctx.threadId));
+      return JSON.stringify(input.accept ? await reception.accept(ctx.threadId, input.accept) : waiting(ctx.threadId));
     },
   });
 
-  async function waiting(threadId: string) {
-    const { letters } = await reception.view(threadId);
-    return letters.filter((item) => item.state === "ждёт" || item.state === "доставляется")
+  function waiting(threadId: string) {
+    return reception.waitingFor(threadId)
       .map((item) => ({ ...item, text: item.text.split(/\r?\n/, 1)[0]?.slice(0, 180) ?? "" }));
   }
 
@@ -777,7 +785,7 @@ export default async function plugin(bb: BbPluginApi) {
         summary: "Показать ожидающие письма текущего треда",
         options: { json: roleOptions.json },
         async run(input, ctx) {
-          const letters = await waiting(threadArg("current", ctx.threadId));
+          const letters = waiting(threadArg("current", ctx.threadId));
           const lines = letters.map((item) => [
             item.id, item.people.map((person) => person.name).join(", "), item.label,
             `${Math.max(0, Math.floor((Date.now() - item.at) / 60_000))} мин`, item.text,

@@ -4,11 +4,12 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { describe, expect, it } from "vitest";
 import type { ReceptionLetter } from "../lib/reception";
 import { receptionSummary } from "../lib/reception-summary";
-import { RECEPTION_TAB } from "../reception-ui";
+import { RECEPTION_ICON, RECEPTION_TAB, ReceptionPanel } from "../reception-ui";
 import { rpcContract } from "../server";
 
 const app = await loadPluginApp(() => import("../app"));
 const action = app.threadHeaderActions.find(({ id }) => id === "reception")!;
+const tab = app.tabs.find(({ id }) => id === "reception")!;
 
 function letter(id: string, state: ReceptionLetter["state"], name: string) {
   return {
@@ -37,7 +38,7 @@ describe("Приёмная", () => {
     let enabled = true;
     const slot = renderSlot(action, { threadId: "thr_test", projectId: "proj_test", isCompactViewport: false }, {
       experimental_rpcContract: rpcContract,
-      rpc: { reception_view: () => ({ enabled, letters }) },
+      rpc: { reception_summary: () => ({ enabled, ...receptionSummary(letters) }) },
       experimental_panel: { openTab: () => true },
     });
     try {
@@ -54,8 +55,30 @@ describe("Приёмная", () => {
       enabled = false;
       await slot.behavior.emitRealtime("roster-changed", null);
       await waitFor(() => expect(slot.queryByRole("button", { name: "Приёмная: 0 ждут" })).toBeNull());
+      expect(slot.inspection.rpcCalls.map(({ method }) => method)).toEqual([
+        "reception_summary", "reception_summary", "reception_summary",
+      ]);
     } finally {
       slot.lifecycle.unmount();
+    }
+  });
+  it("shows the history limit in the visible panel and leaves the hidden panel idle", async () => {
+    expect(tab.icon).toBe(RECEPTION_ICON);
+    const panel = { component: ReceptionPanel };
+    const props = { threadId: "thr_test" };
+    const options = {
+      experimental_rpcContract: rpcContract,
+      rpc: { reception_view: () => ({ enabled: true, letters: waiting, historyTruncated: true }) },
+    };
+    const hidden = renderSlot(panel, props, { ...options, tabVisible: false });
+    expect(hidden.inspection.rpcCalls).toEqual([]);
+    hidden.lifecycle.unmount();
+    const opened = renderSlot(panel, props, options);
+    try {
+      await opened.findByText("Показаны последние 200 писем истории.");
+      expect(opened.inspection.rpcCalls.map(({ method }) => method)).toEqual(["reception_view"]);
+    } finally {
+      opened.lifecycle.unmount();
     }
   });
 });

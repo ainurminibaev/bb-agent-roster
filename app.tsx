@@ -15,7 +15,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { RECEPTION_TAB, ReceptionAction, ReceptionComposerAction, ReceptionPanel, useReception, useReceptionSummary } from "./reception-ui";
+import { RECEPTION_ICON, RECEPTION_TAB, ReceptionAction, ReceptionComposerAction, ReceptionPanel, useReceptionSummary } from "./reception-ui";
 import type { rpcContract } from "./server";
 import {
   type Binding,
@@ -1386,11 +1386,11 @@ export default definePluginApp((app) => {
   app.slots.experimental_tab({
     ...RECEPTION_TAB,
     title: "Приёмная",
-    icon: "agent-roster/roster",
-    useVisible: ({ threadId }) => useReception(threadId).data?.enabled === true,
+    icon: RECEPTION_ICON,
+    useVisible: ({ threadId }) => useReceptionSummary(threadId) !== null,
     component: ReceptionPanel,
   });
-  // BB 0.51 still exposes this compatibility slot. Newer hosts may remove it.
+  // Verified on BB 0.51: the compatibility slot places this in the header action group.
   const slots = app.slots as typeof app.slots & {
     experimental_threadHeaderAction?: (registration: {
       id: string;
