@@ -118,6 +118,7 @@ export function createReception(
   bb: BbPluginApi,
   roles: () => readonly Role[],
   resolveGroups: () => Promise<Map<string, string>>,
+  memoFor: (threadId: string) => Promise<string> = async () => "",
 ) {
   const children = new Map<string, { parent: string | null; name: string }>();
   let groups = new Map<string, string>();
@@ -282,7 +283,8 @@ export function createReception(
       const busy = thread.status === "active";
       if (!receptionNoticeDue(now, oldest, last?.at, busy)) continue;
       const names = [...new Set(waiting.flatMap((row) => read(row.id)?.people.map((person) => person.name.replace(/[\r\n]/g, " ")) ?? []))];
-      const text = `В приёмной ${waiting.length}${busy && names.length ? ` · ${names.join(", ")}` : ""}`;
+      const memo = await memoFor(threadId).catch(() => "");
+      const text = `В приёмной ${waiting.length}${busy && names.length ? ` · ${names.join(", ")}` : ""}${memo ? `\n${memo}` : ""}`;
       const sent = await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
       if (sent) database().prepare("INSERT OR REPLACE INTO reception_signal(role, at) VALUES (?, ?)").run(key, now);
     }

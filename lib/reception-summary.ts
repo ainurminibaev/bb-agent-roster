@@ -16,3 +16,8 @@ export function receptionSummary(letters: readonly ReceptionLetter[]) {
   const buttonLabel = `Приёмная: ${count} ждут${senders ? ` — ${senders}` : ""}`;
   return { count, label, buttonLabel };
 }
+
+/** 0.6.3: a reminder is due once per compaction, only for a thread that got the rules mid-session. */
+export function compactionMemoDue(notice: "on" | "off" | undefined, since: number, lastCompactionAt: number | undefined) {
+  return notice === "on" && lastCompactionAt !== undefined && lastCompactionAt > since;
+}

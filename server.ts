@@ -4,7 +4,7 @@
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createReception, receptionEnabled, receptionLetter } from "./lib/reception";
-import { receptionSummary } from "./lib/reception-summary";
+import { compactionMemoDue, receptionSummary } from "./lib/reception-summary";
 import { createInstaller } from "./lib/install-server";
 import type { FormField } from "./lib/install";
 import { agentsMdSection, appendSection, hasSection, ORCHESTRATOR_RULES, rolePointer } from "./orchestrator-rules";
@@ -224,7 +224,7 @@ export default async function plugin(bb: BbPluginApi) {
   const reception = createReception(bb, () => roster.roles, async () => {
     const active = await resolveAll({ ...roster, roles: roster.roles.filter((role) => receptionEnabled(role) && role.binding.mode === "group") });
     return new Map(active.flatMap((role) => role.active.kind === "thread" ? [[role.id, role.active.threadId]] : []));
-  });
+  }, (threadId) => compactionMemo(threadId));
 
   /** Serialized read-modify-write: concurrent CLI and UI edits do not lose each other. */
   function mutate<T>(change: (draft: Roster) => { roster: Roster; result: T }): Promise<T> {
@@ -722,6 +722,19 @@ export default async function plugin(bb: BbPluginApi) {
   // BB rebuilds contributed instructions only when a provider session starts. A thread
   // made an orchestrator (or stripped of it) mid-session gets the change once, in its queue.
   const NOTICE_KEY = "reception-notice";
+  // 0.6.3: compaction may drop the one-off rules message (system instructions survive it).
+  // After each compaction, the next reception signal carries a two-line reminder; no extra turn.
+  const MEMO_KEY = "reception-memo";
+  const COMPACTION_MEMO = "Напоминание после сжатия контекста: посмотреть приёмную — `bb agent-roster reception`; принять — `bb agent-roster accept <ID|все>`.";
+  async function compactionMemo(threadId: string) {
+    const seen = (await bb.storage.kv.get<Record<string, "on" | "off">>(NOTICE_KEY)) ?? {};
+    if (seen[threadId] !== "on") return ""; // rules came with the session's instructions
+    const since = (await bb.storage.kv.get<number>(`${MEMO_KEY}:${threadId}`)) ?? 0;
+    const [last] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1", types: ["thread/compacted"] });
+    if (!last || !compactionMemoDue(seen[threadId], since, last.createdAt)) return "";
+    await bb.storage.kv.set(`${MEMO_KEY}:${threadId}`, last.createdAt);
+    return COMPACTION_MEMO;
+  }
   async function syncRoleNotices() {
     if (!reception.isReady()) return; // group roles resolve their thread only after the first refresh
     const seen = (await bb.storage.kv.get<Record<string, "on" | "off">>(NOTICE_KEY)) ?? {};
@@ -735,6 +748,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         await bb.sdk.threads.send({ threadId: id, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] });
         seen[id] = on ? "on" : "off";
+        if (on) await bb.storage.kv.set(`${MEMO_KEY}:${id}`, Date.now());
         await bb.storage.kv.set(NOTICE_KEY, seen);
       } catch { /* the next pass retries */ }
     }
