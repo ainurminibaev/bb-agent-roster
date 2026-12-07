@@ -107,7 +107,14 @@ export function receptionDecision(
   return { action: "proceed" };
 }
 
-export function receptionNoticeDue(now: number, oldest: number, last: number | undefined, busy: boolean) {
+/** Turn end: the orchestrator has just finished a turn while reports were waiting. */
+export type ReceptionTurn = { newest: number; idleAt?: number; lastBusy?: boolean };
+
+export function receptionNoticeDue(now: number, oldest: number, last: number | undefined, busy: boolean, turn?: ReceptionTurn) {
+  // Signal at once when a turn ends with reports waiting, unless the orchestrator already heard
+  // about them after that turn. A turn started by our own idle signal does not re-trigger it.
+  if (!busy && turn?.idleAt !== undefined && turn.idleAt >= oldest && (last === undefined ||
+    (turn.idleAt > last && (turn.lastBusy || turn.newest > last)))) return true;
   if (now - oldest < FIRST_NOTICE_MS) return false;
   if (last === undefined) return true;
   if (busy) return now - last >= BUSY_NOTICE_MS;
@@ -216,7 +223,13 @@ export function createReception(
     return receptionDecision(ctx, bb.pluginId, () => keyOf(ctx.thread.id), enabled, childOf, isCopy);
   });
   for (const event of ["thread.created", "thread.active", "thread.idle", "thread.archived", "thread.unarchived", "thread.deleted"] as const) {
-    bb.events.on(event, ({ thread }) => { remember(thread); });
+    bb.events.on(event, ({ thread }) => {
+      remember(thread);
+      if (event === "thread.idle" && [...destinations.values()].includes(thread.id)) {
+        idleAt.set(thread.id, Date.now());
+        void runSignals();
+      }
+    });
   }
   bb.events.on("experimental_thread.parentChanged", ({ thread }) => { remember(thread); });
   bb.events.on("message.queued", ({ entry }) => {
@@ -233,6 +246,9 @@ export function createReception(
   bb.events.on("message.cancelled", ({ entry }) => { try { finish(entry, "удалено"); } catch (error) { report(error); } });
 
   let destinations = new Map<string, string>();
+  // In memory only: after a restart the regular timing applies.
+  const idleAt = new Map<string, number>();
+  const lastBusy = new Map<string, boolean>();
   async function refresh() {
     database();
     groups = await resolveGroups();
@@ -281,13 +297,23 @@ export function createReception(
       const last = database().prepare("SELECT at FROM reception_signal WHERE role = ?").get(key) as { at: number } | undefined;
       const oldest = Math.min(...waiting.map((row) => row.createdAt));
       const busy = thread.status === "active";
-      if (!receptionNoticeDue(now, oldest, last?.at, busy)) continue;
+      const newest = Math.max(...waiting.map((row) => row.createdAt));
+      if (!receptionNoticeDue(now, oldest, last?.at, busy, { newest, idleAt: idleAt.get(threadId), lastBusy: lastBusy.get(key) })) continue;
       const names = [...new Set(waiting.flatMap((row) => read(row.id)?.people.map((person) => person.name.replace(/[\r\n]/g, " ")) ?? []))];
       const memo = await memoFor(threadId).catch(() => "");
       const text = `В приёмной ${waiting.length}${busy && names.length ? ` · ${names.join(", ")}` : ""}${memo ? `\n${memo}` : ""}`;
       const sent = await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
-      if (sent) database().prepare("INSERT OR REPLACE INTO reception_signal(role, at) VALUES (?, ?)").run(key, now);
+      if (sent) {
+        database().prepare("INSERT OR REPLACE INTO reception_signal(role, at) VALUES (?, ?)").run(key, now);
+        lastBusy.set(key, busy);
+      }
     }
+  }
+  let signalJob = Promise.resolve();
+  function runSignals() {
+    const job = signalJob.then(signals);
+    signalJob = job.catch(report);
+    return signalJob;
   }
   bb.background.service("reception", {
     async start(signal) {
@@ -295,7 +321,7 @@ export function createReception(
       while (!signal.aborted) {
         try {
           if (!ready) await changed();
-          await signals();
+          await runSignals();
         } catch (error) { report(error); }
         await sleep(15_000, undefined, { signal }).catch(() => undefined);
       }

@@ -80,6 +80,23 @@ describe("Приёмная: сигналы", () => {
     expect(receptionNoticeDue(374_999, 100_000, 75_000, false)).toBe(false);
     expect(receptionNoticeDue(375_000, 100_000, 75_000, false)).toBe(true);
   });
+
+  it("signals at once when the orchestrator finishes a turn with reports waiting", () => {
+    // Reports came during the turn, nothing announced yet: no 75-second wait.
+    expect(receptionNoticeDue(31_000, 10_000, undefined, false, { newest: 20_000, idleAt: 30_000 })).toBe(true);
+    // Announced mid-turn: once more right after the turn.
+    expect(receptionNoticeDue(200_000, 10_000, 100_000, false, { newest: 20_000, idleAt: 190_000, lastBusy: true })).toBe(true);
+    // New report after the last signal, turn ended later.
+    expect(receptionNoticeDue(200_000, 10_000, 100_000, false, { newest: 150_000, idleAt: 190_000, lastBusy: false })).toBe(true);
+    // The turn our own idle signal started does not trigger another one.
+    expect(receptionNoticeDue(200_000, 10_000, 100_000, false, { newest: 20_000, idleAt: 190_000, lastBusy: false })).toBe(false);
+    // Already announced after the turn ended.
+    expect(receptionNoticeDue(200_000, 10_000, 195_000, false, { newest: 20_000, idleAt: 190_000, lastBusy: true })).toBe(false);
+    // Report arrived after the turn ended: the regular 75-second wait.
+    expect(receptionNoticeDue(60_000, 40_000, undefined, false, { newest: 40_000, idleAt: 30_000 })).toBe(false);
+    // Still busy: regular timing.
+    expect(receptionNoticeDue(31_000, 10_000, undefined, true, { newest: 20_000, idleAt: 30_000 })).toBe(false);
+  });
 });
 
 async function readHarness(childCount: number) {
